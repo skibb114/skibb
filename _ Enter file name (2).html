@@ -1,0 +1,244 @@
+
+
+
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mini VM — Open YouTube</title>
+<style>
+  :root{
+    --bg:#0b0b0d; --panel:#0f1720; --muted:#9aa0a6; --accent:#ff4757; --glass:rgba(255,255,255,0.03);
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, Arial;
+  }
+  html,body{height:100%;margin:0;background:linear-gradient(180deg,#071018,#08111a);color:#fff;display:flex;align-items:center;justify-content:center}
+  /* VM window */
+  .vm {
+    width: 1024px;
+    max-width:calc(100% - 32px);
+    height: 640px;
+    max-height:calc(100% - 32px);
+    background:var(--panel);
+    border-radius:10px;
+    box-shadow: 0 18px 40px rgba(2,6,23,0.7);
+    overflow:hidden;
+    display:flex;
+    flex-direction:column;
+    border:1px solid rgba(255,255,255,0.04);
+  }
+
+  .vm-header{
+    height:52px;
+    display:flex;
+    align-items:center;
+    gap:12px;
+    padding:8px 12px;
+    background:linear-gradient(180deg, rgba(255,255,255,0.02), transparent);
+    border-bottom:1px solid rgba(255,255,255,0.02);
+  }
+  .dots{display:flex;gap:8px}
+  .dot{width:12px;height:12px;border-radius:50%}
+  .dot.close{background:#ff5f56} .dot.min{background:#ffbd2e} .dot.max{background:#27c93f}
+
+  .address-row{display:flex;align-items:center;gap:8px;flex:1}
+  .btn{background:var(--glass);border:1px solid rgba(255,255,255,0.02);padding:6px 8px;border-radius:6px;cursor:pointer;font-weight:600;color:var(--muted)}
+  .address{flex:1;display:flex;gap:8px;align-items:center}
+  .address input{
+    width:100%;padding:8px 10px;border-radius:8px;border:0;background:rgba(255,255,255,0.02);color:#fff;font-size:14px
+  }
+  .go{background:var(--accent);border:0;padding:8px 12px;border-radius:8px;color:#fff;cursor:pointer}
+
+  /* iframe area */
+  .viewport{flex:1;background:#000;display:flex;flex-direction:column}
+  .frame-wrap{flex:1;position:relative;overflow:hidden}
+  iframe{width:100%;height:100%;border:0;background:#000}
+
+  /* footer */
+  .vm-footer{height:48px;display:flex;align-items:center;justify-content:space-between;padding:8px 12px;border-top:1px solid rgba(255,255,255,0.02);color:var(--muted);font-size:13px}
+  .notice{color:#f6f6f6;background:linear-gradient(90deg, rgba(255,255,255,0.02), transparent);padding:8px;border-radius:8px}
+
+  /* small */
+  @media (max-width:800px){
+    .vm{height:520px}
+  }
+</style>
+
+
+  <div class="vm" id="vm">
+    <div class="vm-header" id="dragHandle" title="Drag (not actually draggable across screen in this demo)">
+      <div class="dots" aria-hidden="true">
+        <div class="dot close"></div><div class="dot min"></div><div class="dot max"></div>
+      </div>
+
+      <div class="address-row">
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="btn" id="backBtn" title="Go back">◀</button>
+          <button class="btn" id="forwardBtn" title="Go forward">▶</button>
+        </div>
+
+        <div class="address" role="search">
+          <input id="addressInput" type="text" value="https://www.youtube.com" aria-label="Address bar">
+          <button class="go" id="goBtn">Open</button>
+        </div>
+
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="btn" id="openNew">Open in new tab ↗</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="viewport">
+      <div class="frame-wrap" id="frameWrap" aria-live="polite">
+        <!-- iframe. Note: many sites prevent embedding via X-Frame-Options/CSP -->
+        <iframe id="vmFrame" src="about:blank" sandbox="allow-scripts allow-forms allow-same-origin allow-popups"></iframe>
+      </div>
+
+      <div class="vm-footer">
+        <div class="notice" id="status">Type a URL (default: YouTube) and click Open. If the site blocks embedding, use "Open in new tab".</div>
+        <div id="urlHint" style="opacity:0.9"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  (function(){
+    const frame = document.getElementById('vmFrame');
+    const addr = document.getElementById('addressInput');
+    const goBtn = document.getElementById('goBtn');
+    const openNew = document.getElementById('openNew');
+    const status = document.getElementById('status');
+    const backBtn = document.getElementById('backBtn');
+    const forwardBtn = document.getElementById('forwardBtn');
+
+    // simple parent-side history (tracks only URLs loaded via the address bar)
+    const history = [];
+    let historyIndex = -1;
+
+    function normalizeURL(u){
+      try{
+        // if user types e.g. youtube.com, make it full
+        let url = new URL(u);
+        return url.toString();
+      }catch(e){
+        // try to add https://
+        try{ let url = new URL('https://' + u); return url.toString(); }catch(e2){ return null; }
+      }
+    }
+
+    function loadURL(raw){
+      const url = normalizeURL(raw);
+      if(!url){
+        status.textContent = 'Invalid URL.';
+        return;
+      }
+
+      status.textContent = 'Loading ' + url + ' ...';
+      // set iframe src
+      frame.src = url;
+
+      // push into our history (trim forward entries if a new navigation occurs)
+      if(historyIndex < history.length - 1) history.splice(historyIndex + 1);
+      history.push(url);
+      historyIndex = history.length - 1;
+      updateNavButtons();
+      // Always show the fallback link text
+      openNew.setAttribute('data-url', url);
+
+      // Some sites block embedding. We can't reliably detect block in all browsers due to cross-origin restrictions.
+      // We'll provide a visible fallback button below; also show a message after a short timeout if it appears broken.
+      let loaded = false;
+      const t = setTimeout(()=> {
+        // If frame still has about:blank or frame hasn't visually loaded, tell user to use fallback
+        // This is heuristic — cross-origin restrictions prevent reliable introspection.
+        if (!loaded) {
+          status.innerHTML = 'If the page did not load inside the VM (some sites block embedding), click <strong>Open in new tab ↗</strong>.';
+        }
+      }, 1500);
+
+      frame.onload = () => {
+        loaded = true;
+        clearTimeout(t);
+        // We still cannot inspect cross-origin content; just report success.
+        status.textContent = 'Loaded: ' + url;
+      };
+    }
+
+    function goBack(){
+      if(historyIndex > 0){
+        historyIndex--;
+        const url = history[historyIndex];
+        frame.src = url;
+        addr.value = url;
+        openNew.setAttribute('data-url', url);
+        status.textContent = 'Loaded: ' + url;
+      }
+      updateNavButtons();
+    }
+    function goForward(){
+      if(historyIndex < history.length - 1){
+        historyIndex++;
+        const url = history[historyIndex];
+        frame.src = url;
+        addr.value = url;
+        openNew.setAttribute('data-url', url);
+        status.textContent = 'Loaded: ' + url;
+      }
+      updateNavButtons();
+    }
+    function updateNavButtons(){
+      backBtn.disabled = historyIndex <= 0;
+      forwardBtn.disabled = historyIndex >= history.length - 1;
+    }
+
+    goBtn.addEventListener('click', ()=> {
+      const u = addr.value.trim();
+      if(!u) return;
+      loadURL(u);
+    });
+    addr.addEventListener('keydown', (e)=> { if(e.key === 'Enter') goBtn.click(); });
+
+    openNew.addEventListener('click', ()=> {
+      const target = openNew.getAttribute('data-url') || addr.value || 'https://www.youtube.com';
+      // open in new tab/window
+      window.open(target, '_blank', 'noopener');
+    });
+
+    backBtn.addEventListener('click', ()=> goBack());
+    forwardBtn.addEventListener('click', ()=> goForward());
+
+    // initialize to YouTube
+    addr.value = 'https://www.youtube.com';
+    loadURL(addr.value);
+
+    // Optional: make the VM header draggable inside the page (not across the OS)
+    (function enableDrag(){
+      const vm = document.getElementById('vm');
+      const handle = document.getElementById('dragHandle');
+      let dragging=false, startX, startY, startLeft, startTop;
+      handle.addEventListener('mousedown', (e)=> {
+        dragging=true;
+        startX = e.clientX; startY = e.clientY;
+        const rect = vm.getBoundingClientRect();
+        startLeft = rect.left; startTop = rect.top;
+        vm.style.position='absolute';
+        vm.style.margin='0';
+        vm.style.left = startLeft + 'px';
+        vm.style.top = startTop + 'px';
+        vm.style.zIndex = 9999;
+        document.body.style.userSelect='none';
+      });
+      document.addEventListener('mousemove', (e)=> {
+        if(!dragging) return;
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        vm.style.left = (startLeft + dx) + 'px';
+        vm.style.top = (startTop + dy) + 'px';
+      });
+      document.addEventListener('mouseup', ()=> {
+        dragging=false;
+        document.body.style.userSelect='';
+      });
+    })();
+
+  })();
+</script>
+
+
